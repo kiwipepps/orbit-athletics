@@ -22,7 +22,7 @@ from utils.db_utils import supabase
 # CONFIGURATION
 # ===========================
 # 🔴 Set to True ONLY after verifying the logs!
-COMMIT_CHANGES = True  
+COMMIT_CHANGES = True
 
 # EVENT DICTIONARY (Mappings)
 EVENT_MAPPING = {
@@ -274,3 +274,5 @@ def run_auto_audit():
 
 if __name__ == "__main__":
     run_auto_audit()
+
+

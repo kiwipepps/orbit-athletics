@@ -7,18 +7,24 @@ import collections
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from utils.db_utils import supabase
 
+# 🟢 SAFETY: this script previously had no gate at all and called merge_entities
+# directly. Prints intended merges instead of writing to Supabase until verified.
+# Defaults to safe (dry) even if unset — a scheduled/nightly run must explicitly set
+# SCRAPER_LIVE=1 to write for real. Manual/interactive runs stay safe by default.
+DRY_RUN = os.getenv("SCRAPER_LIVE", "") != "1"
+
 def fetch_all_entities():
     print("⏳ Fetching ALL entities from database (this may take a moment)...")
-    
+
     all_rows = []
     start = 0
     batch_size = 1000  # Max allowed by Supabase
-    
+
     while True:
         # Fetch range: 0-999, then 1000-1999, etc.
         print(f"   -> Fetching rows {start} to {start + batch_size}...")
         res = supabase.table("entities")\
-            .select("id,name,nationality")\
+            .select("id,name,nationality,date_of_birth")\
             .range(start, start + batch_size - 1)\
             .execute()
         
@@ -56,6 +62,8 @@ def perform_safe_merges():
         return
 
     print(f"👉 Found {len(duplicates)} duplicate groups to analyze.\n")
+    if DRY_RUN:
+        print("🧪 DRY_RUN is on: printing intended merges instead of writing to Supabase.\n")
 
     success_count = 0
     skip_count = 0
@@ -63,16 +71,24 @@ def perform_safe_merges():
     for name_key, entries in duplicates.items():
         # Use the first real name for display (since key is lowercase)
         display_name = entries[0]['name']
-        
+
         ids = [e['id'] for e in entries]
         nationalities = [e['nationality'] for e in entries]
 
         # Filter out None/Null nationalities for checking conflict
         valid_nats = set(n for n in nationalities if n and n != "UNK")
 
+        # 🟢 DOB GATE: nationality-only matching can't tell two different people
+        # with the same name and same/unknown country apart. Require DOBs to be
+        # compatible (matching, or missing on at least one side) before merging —
+        # if both sides have a DOB and they disagree, these are different people.
+        dobs = set(e['date_of_birth'] for e in entries if e.get('date_of_birth'))
+        dob_conflict = len(dobs) >= 2
+
         # CASE 1: SAFE MERGE
         # Either 0 valid nationalities (all UNK) OR exactly 1 valid nationality (all USA)
-        if len(valid_nats) <= 1:
+        # AND no conflicting date_of_birth values.
+        if len(valid_nats) <= 1 and not dob_conflict:
             unique_nat_label = list(valid_nats)[0] if valid_nats else "UNK"
             print(f"✅ Safe Merge: {display_name} ({unique_nat_label})")
             
@@ -84,9 +100,13 @@ def perform_safe_merges():
             dupes_to_merge = [e['id'] for e in entries[1:]]
 
             for dup_id in dupes_to_merge:
+                if DRY_RUN:
+                    print(f"   [DRY RUN] Would merge {dup_id} into {master_id}")
+                    success_count += 1
+                    continue
                 try:
                     supabase.rpc("merge_entities", {
-                        "master_id": master_id, 
+                        "master_id": master_id,
                         "duplicate_id": dup_id
                     }).execute()
                     print(f"   -> Merged {dup_id} into {master_id}")
@@ -96,7 +116,10 @@ def perform_safe_merges():
 
         # CASE 2: CONFLICT (Skip)
         else:
-            print(f"⚠️ Skipping Mixed Nationalities: {display_name} {list(valid_nats)}")
+            if dob_conflict:
+                print(f"⚠️ Skipping Conflicting DOBs: {display_name} {list(dobs)}")
+            else:
+                print(f"⚠️ Skipping Mixed Nationalities: {display_name} {list(valid_nats)}")
             skip_count += 1
 
     print("\n------------------------------------------------")

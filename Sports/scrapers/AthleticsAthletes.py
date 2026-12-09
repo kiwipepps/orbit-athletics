@@ -1,25 +1,37 @@
-import time
-import re
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-import undetected_chromedriver as uc
-from datetime import datetime
-from tqdm import tqdm
 import sys
 import os
+import time
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
 
 # 🟢 BULLETPROOF IMPORT PATHING
 # This tells Python to look one folder up (in the Sports folder) so it can find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from utils.db_utils import upsert_entity, standardize_event_name
+from utils.wa_fetch import BASE_URL, fetch_html
+
+# 🟢 SAFETY: prints intended upserts instead of writing to Supabase until verified.
+# Defaults to safe (dry) even if unset — a scheduled/nightly run must explicitly set
+# SCRAPER_LIVE=1 to write for real. Manual/interactive runs stay safe by default.
+DRY_RUN = os.getenv("SCRAPER_LIVE", "") != "1"
+
+PAGES_PER_EVENT = 2
+
+# 🟢 PERFORMANCE: see WorldAthleticsResults.py for the full rationale — these are
+# I/O-bound Supabase calls, threaded for wall-clock speed. RESULT_WRITE_RETRIES
+# guards against the same transient connection errors seen there.
+WRITE_WORKERS = 5
+RESULT_WRITE_RETRIES = 5
+
 
 def convert_date(date_str):
     try:
         return datetime.strptime(date_str, "%d %b %Y").strftime("%Y-%m-%d")
     except Exception:
         return None
+
 
 def format_name(raw_name):
     parts = raw_name.lstrip('. ').strip().split()
@@ -35,14 +47,6 @@ def format_name(raw_name):
             first_names.insert(0, part.title())
     return f"{' '.join(first_names)} {' '.join(surname_parts)}"
 
-# --- SETUP DRIVER ---
-print("🚀 Launching Browser...")
-options = uc.ChromeOptions()
-options.add_argument("--no-sandbox")
-options.add_argument("--disable-dev-shm-usage")
-# options.add_argument("--headless") 
-driver = uc.Chrome(options=options)
-wait = WebDriverWait(driver, 20)
 
 # --- CONFIG ---
 genders = [
@@ -56,91 +60,121 @@ genders = [
     }
 ]
 
-total_synced = 0
 
-try:
-    for g in genders:
-        gender_label = g["label"]
-        gender_value = g["gender"]
-        base_url = f"https://worldathletics.org/world-rankings/{{}}/{gender_label}"
+def scrape_event_page(gender_label, event_slug, page):
+    url = f"{BASE_URL}/world-rankings/{event_slug}/{gender_label}"
+    soup = fetch_html(url, params={"page": page} if page > 1 else None)
+    return soup.select("table tbody tr")
 
-        for event_slug in tqdm(g["events"], desc=f"Scraping {gender_label.upper()}"):
-            # 🟢 Clean the event name using shared logic
-            clean_event = standardize_event_name(event_slug)
-            
-            url = base_url.format(event_slug)
-            driver.get(url)
-            
-            # --- HANDLE COOKIE POPUP ---
-            try:
-                cookie_btn = WebDriverWait(driver, 5).until(
-                    EC.element_to_be_clickable((By.ID, "CybotCookiebotDialogBodyButtonDecline"))
-                )
-                cookie_btn.click()
-            except:
-                pass 
 
-            # Scrape first 2 pages
-            page = 1
-            while page <= 2:
-                try:
-                    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "table")))
-                    
-                    rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
+def process_athlete(entity_data):
+    """upsert_entity for one athlete row, with retry on transient connection errors
+    (same WinError 10035 / ConnectionTerminated behavior seen under concurrency in
+    WorldAthleticsResults.py). upsert_entity only guards its own SELECT calls
+    internally — its INSERT/UPDATE calls can still raise — so this wraps the whole
+    call in a try/except per attempt rather than relying on a None return alone."""
+    for attempt in range(RESULT_WRITE_RETRIES):
+        try:
+            entity_id = upsert_entity(entity_data)
+            if entity_id:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.3 * (attempt + 1))
+    tqdm.write(f"   ❌ Gave up on {entity_data.get('name')} after {RESULT_WRITE_RETRIES} attempts")
+    return False
+
+
+def main():
+    if DRY_RUN:
+        print("🧪 DRY_RUN is on: printing intended upserts instead of writing to Supabase.")
+
+    total_synced = 0
+    total_printed = 0
+
+    try:
+        for g in genders:
+            gender_label = g["label"]
+            gender_value = g["gender"]
+
+            for event_slug in tqdm(g["events"], desc=f"Scraping {gender_label.upper()}"):
+                clean_event = standardize_event_name(event_slug)
+                jobs = []
+
+                for page in range(1, PAGES_PER_EVENT + 1):
+                    try:
+                        rows = scrape_event_page(gender_label, event_slug, page)
+                    except Exception as e:
+                        tqdm.write(f"⚠️ Failed to fetch {clean_event} ({gender_label}) page {page}: {e}")
+                        break
+
                     if not rows:
-                        print(f"⚠️ No rows found for {clean_event} page {page}")
+                        tqdm.write(f"⚠️ No rows found for {clean_event} page {page}")
                         break
 
                     for row in rows:
-                        cols = row.find_elements(By.TAG_NAME, "td")
-                        if len(cols) >= 5:
-                            try:
-                                rank_txt = cols[0].text.strip()
-                                rank = int(rank_txt) if rank_txt.isdigit() else 999
-                                name = format_name(cols[1].text.strip())
-                                dob_raw = cols[2].text.strip()
-                                nationality = cols[3].text.strip()
-                                points_txt = cols[4].text.strip()
-                                points = int(points_txt) if points_txt.isdigit() else 0
-                                
-                                dob = convert_date(dob_raw)
+                        cols = row.find_all("td")
+                        if len(cols) < 5:
+                            continue
+                        try:
+                            rank_txt = cols[0].get_text(strip=True)
+                            rank = int(rank_txt) if rank_txt.isdigit() else 999
+                            name = format_name(cols[1].get_text(strip=True))
+                            dob_raw = cols[2].get_text(strip=True)
+                            nationality = cols[3].get_text(strip=True)
+                            points_txt = cols[4].get_text(strip=True)
+                            points = int(points_txt) if points_txt.isdigit() else 0
 
-                                # --- PREPARE DATA (With Clean Keys) ---
-                                entity_data = {
-                                    "name": name,
-                                    "nationality": nationality,
-                                    "dob": dob,
-                                    "gender": gender_value,
-                                    "category": "Sport",
-                                    "subcategory": "Athletics",
-                                    "details": {
-                                        # 🟢 Using 'clean_event' (e.g., 'Shot Put')
-                                        f"ranking_{clean_event}": rank, 
-                                        f"points_{clean_event}": points
-                                    }
+                            dob = convert_date(dob_raw)
+
+                            # 🟢 STABLE ID: each ranking row carries data-athlete-url,
+                            # e.g. "/athletes/jamaica/oblique-seville-14737998" — the same
+                            # country/slug shape as the results page's urlSlug, so both
+                            # scrapers produce an identical dedupe key.
+                            athlete_url = row.get("data-athlete-url") or ""
+                            external_id = athlete_url.replace("/athletes/", "").strip("/") or None
+
+                            entity_data = {
+                                "name": name,
+                                "nationality": nationality,
+                                "dob": dob,
+                                "gender": gender_value,
+                                "category": "Sport",
+                                "subcategory": "Athletics",
+                                "external_id": external_id,
+                                "details": {
+                                    f"ranking_{clean_event}": rank,
+                                    f"points_{clean_event}": points
                                 }
-                                
-                                upsert_entity(entity_data)
-                                total_synced += 1
-                            except Exception as e:
+                            }
+
+                            if DRY_RUN:
+                                total_printed += 1
+                                if total_printed <= 20:
+                                    tqdm.write(f"   [DRY RUN] {name} ({nationality}) | {clean_event} | rank={rank} points={points} dob={dob} external_id={external_id}")
                                 continue
 
-                    # Next Page
-                    try:
-                        next_btn = driver.find_element(By.CSS_SELECTOR, "a.btn--pag-next")
-                        driver.execute_script("arguments[0].click();", next_btn)
-                        page += 1
-                        time.sleep(2)
-                    except:
-                        break 
+                            jobs.append(entity_data)
+                        except Exception:
+                            continue
 
-                except Exception as e:
-                    break
+                if jobs:
+                    with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as executor:
+                        futures = [executor.submit(process_athlete, job) for job in jobs]
+                        for future in as_completed(futures):
+                            if future.result():
+                                total_synced += 1
 
-except KeyboardInterrupt:
-    print("\n🛑 Stopped by user.")
-except Exception as e:
-    print(f"\n❌ Critical Error: {e}")
-finally:
-    print(f"\n✅ Sync Complete. {total_synced} athletes processed.")
-    driver.quit()
+    except KeyboardInterrupt:
+        print("\n🛑 Stopped by user.")
+    except Exception as e:
+        print(f"\n❌ Critical Error: {e}")
+    finally:
+        if DRY_RUN:
+            print(f"\n🧪 DRY_RUN complete. {total_printed} athlete rows would have been processed.")
+        else:
+            print(f"\n✅ Sync Complete. {total_synced} athletes processed.")
+
+
+if __name__ == "__main__":
+    main()

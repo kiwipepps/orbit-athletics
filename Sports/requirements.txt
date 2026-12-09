@@ -1,0 +1,10 @@
+# Install with:  py -3.13 -m pip install -r requirements.txt
+supabase
+python-dotenv
+selenium
+webdriver-manager
+requests
+beautifulsoup4
+pandas
+tqdm
+flask

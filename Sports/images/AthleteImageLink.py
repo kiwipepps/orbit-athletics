@@ -192,11 +192,19 @@ def update_staging_status(entity_id, status, pending_download=False, source_url=
 # =========================
 # MAIN
 # =========================
+# 🟢 RUN_ONCE=1 exits as soon as the current backlog is drained instead of sleeping
+# forever — lets this run as one bounded step in a nightly pipeline rather than a
+# standing daemon. Default (unset) behavior is unchanged: runs continuously.
+RUN_ONCE = os.getenv("RUN_ONCE", "") == "1"
+
 def run():
     print("🔎 Starting Image Linker (with Comprehensive Nationality Check)...")
     while True:
         batch = fetch_entities(BATCH_LIMIT)
         if not batch:
+            if RUN_ONCE:
+                print("✅ Backlog drained. Exiting (RUN_ONCE=1).")
+                break
             print("💤 No candidates found. Sleeping...")
             time.sleep(60)
             continue

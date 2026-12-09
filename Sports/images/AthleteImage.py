@@ -103,18 +103,26 @@ def mark_download_complete(entity_id, success=True, error_type=None):
 # =========================
 # MAIN LOOP
 # =========================
+# 🟢 RUN_ONCE=1 exits as soon as the current backlog is drained instead of sleeping
+# forever — lets this run as one bounded step in a nightly pipeline rather than a
+# standing daemon. Default (unset) behavior is unchanged: runs continuously.
+RUN_ONCE = os.getenv("RUN_ONCE", "") == "1"
+
 def run():
     print("⬇️ Starting Image Downloader...")
-    
+
     # Fix URL warning by stripping trailing slash if present in env (Optional helper)
     # (Supabase client usually handles this, but printing for sanity)
-    
+
     try: supabase.storage.get_bucket(SUPABASE_BUCKET)
     except: print(f"⚠️ Warning: Bucket '{SUPABASE_BUCKET}' might not exist.")
 
     while True:
         pending = fetch_pending_downloads()
         if not pending:
+            if RUN_ONCE:
+                print("✅ Backlog drained. Exiting (RUN_ONCE=1).")
+                break
             print("💤 No pending downloads. Sleeping...")
             time.sleep(60)
             continue
