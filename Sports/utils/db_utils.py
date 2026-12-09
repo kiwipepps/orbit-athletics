@@ -216,68 +216,8 @@ def upsert_event(entity_id, event_data, combined_context=None):
     except Exception as e:
         print(f"Error upserting event: {e}")
 
-def standardize_event_name(name):
-    """
-    Centralized logic to clean event names from any source (URL slugs, Result tables, CSVs).
-    Input examples: "shot-put", "Women's 100m Final", "10000m", "3000mSC"
-    Output examples: "Shot Put", "100m", "10,000m", "3,000mSC"
-    """
-    if not name: return ""
-    
-    # 1. Normalize basic text
-    name = name.lower()
-    name = name.replace("short track", "")
-    name = name.replace("cross country", "XC")
-    # Remove noise words often found in result tables
-    name = re.sub(r"\b(women's|men's|women|men|final|heats|heat|semi-final|round \d+|qualification|group [a-z]|senior race|u20 race|race)\b", "", name)
-    name = re.sub(r"\s+", " ", name).strip()
-    
-    # 2. Map Common Shortcodes & Slugs
-    slug_map = {
-        "sp": "Shot Put", "shotput": "Shot Put", "shot-put": "Shot Put",
-        "dt": "Discus", "discus": "Discus", "discus-throw": "Discus",
-        "jt": "Javelin", "javelin": "Javelin", "javelin-throw": "Javelin",
-        "ht": "Hammer Throw", "hammer": "Hammer Throw", "hammer-throw": "Hammer Throw",
-        "lj": "Long Jump", "longjump": "Long Jump", "long-jump": "Long Jump",
-        "tj": "Triple Jump", "triplejump": "Triple Jump", "triple-jump": "Triple Jump",
-        "hj": "High Jump", "highjump": "High Jump", "high-jump": "High Jump",
-        "pv": "Pole Vault", "polevault": "Pole Vault", "pole-vault": "Pole Vault",
-        "wt": "Weight Throw", "weightthrow": "Weight Throw", "weight-throw": "Weight Throw",
-        "dec": "Decathlon", "hep": "Heptathlon", "pen": "Pentathlon"
-    }
-    if name in slug_map:
-        return slug_map[name]
-
-    # 3. Hurdles Standardization
-    if "110m" in name and "hurdles" in name: return "110mH"
-    if "100m" in name and "hurdles" in name: return "100mH"
-    if "400m" in name and "hurdles" in name: return "400mH"
-    
-    # 4. Steeplechase
-    if "3000m" in name and "steeplechase" in name: return "3,000mSC"
-    if "2000m" in name and "steeplechase" in name: return "2,000mSC"
-
-    # 5. Walks
-    if "walk" in name:
-        if "20km" in name: return "20km Walk"
-        if "35km" in name: return "35km Walk"
-        if "50km" in name: return "50km Walk"
-        if "10000" in name: return "10,000m Walk"
-        # Generic fallback
-        return name.replace("walk", " Walk").title()
-
-    # 6. Distance Formatting (Add commas: 10000m -> 10,000m)
-    # Fix spacing first: "10000 m" -> "10000m"
-    name = name.replace("metres", "m").replace("meters", "m")
-    name = re.sub(r"(\d)\s+m\b", r"\1m", name)
-    
-    match = re.match(r"^(\d+)m$", name)
-    if match:
-        dist = int(match.group(1))
-        return f"{dist:,}m"
-
-    # 7. Fallback Title Case
-    return name.title()
+# Event-name cleanup lives in utils/event_names.py (single source of truth).
+from utils.event_names import standardize_event_name, discipline_key  # noqa: E402,F401
 
 # 🟢 CONSOLIDATED: single source of truth for combined-events (Decathlon/Heptathlon/
 # Pentathlon) parent/child linking. Previously duplicated between WorldAthleticsResults.py

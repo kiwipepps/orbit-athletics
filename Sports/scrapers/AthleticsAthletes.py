@@ -9,7 +9,7 @@ from tqdm import tqdm
 # This tells Python to look one folder up (in the Sports folder) so it can find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from utils.db_utils import upsert_entity, standardize_event_name
+from utils.db_utils import upsert_entity, standardize_event_name, discipline_key
 from utils.wa_fetch import BASE_URL, fetch_html
 
 # 🟢 SAFETY: prints intended upserts instead of writing to Supabase until verified.
@@ -143,8 +143,8 @@ def main():
                                 "subcategory": "Athletics",
                                 "external_id": external_id,
                                 "details": {
-                                    f"ranking_{clean_event}": rank,
-                                    f"points_{clean_event}": points
+                                    f"ranking_{discipline_key(clean_event)}": rank,
+                                    f"points_{discipline_key(clean_event)}": points
                                 }
                             }
 

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 # 🟢 BULLETPROOF IMPORT PATHING
 # Tells Python to look one folder up to find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from utils.db_utils import upsert_entity, upsert_event, supabase, standardize_event_name, run_combined_events_fix
+from utils.db_utils import upsert_entity, upsert_event, supabase, standardize_event_name, discipline_key, run_combined_events_fix
 from utils.wa_fetch import BASE_URL, fetch_next_data
 
 from tqdm import tqdm
@@ -40,7 +40,7 @@ DETAILS_UPDATE_RETRIES = 3
 def update_entity_details(entity_id, discipline_clean):
     if not entity_id or not discipline_clean: return
     # Basic key cleaning for DB column compatibility
-    disc_key = discipline_clean.lower().replace(" ", "").replace("shorttrack", "").replace(",", "")
+    disc_key = discipline_key(discipline_clean)
     for attempt in range(DETAILS_UPDATE_RETRIES):
         try:
             res = supabase.table("entities").select("details").eq("id", entity_id).single().execute()

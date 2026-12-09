@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 🟢 BULLETPROOF IMPORT PATHING
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from utils.db_utils import supabase
+from utils.db_utils import supabase, discipline_key
 
 # 🟢 SAFETY: prints intended updates instead of writing to Supabase until verified.
 # Defaults to safe (dry) even if unset - a scheduled run must explicitly set
@@ -32,7 +32,7 @@ BATCH_SIZE = 1000
 
 
 def disc_key_from_clean(discipline_clean):
-    return discipline_clean.lower().replace(" ", "").replace("shorttrack", "").replace(",", "")
+    return discipline_key(discipline_clean)
 
 
 def fetch_all(table, columns):
