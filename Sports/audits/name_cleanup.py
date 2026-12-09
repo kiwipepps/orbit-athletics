@@ -24,7 +24,7 @@ def fetch_all_entities():
         # Fetch range: 0-999, then 1000-1999, etc.
         print(f"   -> Fetching rows {start} to {start + batch_size}...")
         res = supabase.table("entities")\
-            .select("id,name,nationality,date_of_birth")\
+            .select("id,name,nationality,date_of_birth,gender,external_id")\
             .range(start, start + batch_size - 1)\
             .execute()
         
@@ -84,11 +84,16 @@ def perform_safe_merges():
         # if both sides have a DOB and they disagree, these are different people.
         dobs = set(e['date_of_birth'] for e in entries if e.get('date_of_birth'))
         dob_conflict = len(dobs) >= 2
+        # 🟢 Same gate for gender and World Athletics ID: two different values = two people.
+        genders = set(e['gender'] for e in entries if e.get('gender'))
+        ext_ids = set(e['external_id'] for e in entries if e.get('external_id'))
+        gender_conflict = len(genders) >= 2
+        ext_conflict = len(ext_ids) >= 2
 
         # CASE 1: SAFE MERGE
         # Either 0 valid nationalities (all UNK) OR exactly 1 valid nationality (all USA)
-        # AND no conflicting date_of_birth values.
-        if len(valid_nats) <= 1 and not dob_conflict:
+        # AND no conflicting date_of_birth, gender or World Athletics ID.
+        if len(valid_nats) <= 1 and not (dob_conflict or gender_conflict or ext_conflict):
             unique_nat_label = list(valid_nats)[0] if valid_nats else "UNK"
             print(f"✅ Safe Merge: {display_name} ({unique_nat_label})")
             
@@ -118,6 +123,8 @@ def perform_safe_merges():
         else:
             if dob_conflict:
                 print(f"⚠️ Skipping Conflicting DOBs: {display_name} {list(dobs)}")
+            elif gender_conflict or ext_conflict:
+                print(f"⚠️ Skipping Different People (gender/WA ID differ): {display_name}")
             else:
                 print(f"⚠️ Skipping Mixed Nationalities: {display_name} {list(valid_nats)}")
             skip_count += 1

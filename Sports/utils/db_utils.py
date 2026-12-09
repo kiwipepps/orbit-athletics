@@ -28,6 +28,29 @@ def create_slug(name, nationality):
     slug = re.sub(r'[\s]+', '-', slug)
     return slug
 
+def _could_be_same_person(row, external_id, gender):
+    """A name+country slug match is only the same athlete if nothing contradicts it:
+    both have World Athletics IDs that differ -> different people; genders differ -> different people."""
+    row_ext = row.get("external_id")
+    if external_id and row_ext and row_ext != external_id:
+        return False
+    if gender and row.get("gender") and row["gender"] != gender:
+        return False
+    return True
+
+
+def _free_slug(base):
+    """base if unused, else base-2, base-3, ... (slug is unique in entities)."""
+    rows = supabase.table("entities").select("slug").or_(f"slug.eq.{base},slug.like.{base}-*").execute().data or []
+    taken = {r["slug"] for r in rows}
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}-{n}" in taken:
+        n += 1
+    return f"{base}-{n}"
+
+
 def upsert_entity(data_or_name, nationality=None, discipline=None):
     """
     Smart Upsert. Dedupes by external_id (World Athletics' own stable athlete
@@ -43,11 +66,13 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
         gender = athlete_data.get("gender", "male")
         dob = athlete_data.get("date_of_birth") or athlete_data.get("dob")
         external_id = athlete_data.get("external_id")
+        incoming_gender = athlete_data.get("gender")  # None if the source didn't say
     else:
         name = data_or_name
         gender = "male"
         dob = None
         external_id = None
+        incoming_gender = None
 
     if nationality in ["UNK", "None", ""]:
         nationality = None
@@ -70,13 +95,20 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
                 existing_data = response_ext.data[0]
 
         if not existing_data:
-            response = supabase.table("entities").select("*").eq("slug", target_slug).execute()
-            if response.data:
-                existing_data = response.data[0]
+            # Same name + country can be several different people (common in
+            # e.g. Chinese youth results), stored as slug, slug-2, slug-3...
+            # Only reuse a profile that could actually be this athlete.
+            candidates = supabase.table("entities").select("*").or_(
+                f"slug.eq.{target_slug},slug.like.{target_slug}-*"
+            ).execute().data or []
+            match = next((c for c in candidates if external_id and c.get("external_id") == external_id), None) \
+                or next((c for c in candidates if _could_be_same_person(c, external_id, incoming_gender)), None)
+            if match:
+                existing_data = match
                 matched_by_slug = True
             elif nationality:
                 response_fallback = supabase.table("entities").select("*").eq("slug", fallback_slug).execute()
-                if response_fallback.data:
+                if response_fallback.data and _could_be_same_person(response_fallback.data[0], external_id, incoming_gender):
                     existing_data = response_fallback.data[0]
                     matched_by_slug = True
                     supabase.table("entities").update({
@@ -109,7 +141,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
     else:
         payload = {
             "name": name,
-            "slug": target_slug,
+            "slug": _free_slug(target_slug),
             "category": "Sport",
             "subcategory": "Athletics",
             "nationality": nationality or "UNK",
@@ -152,13 +184,13 @@ def get_or_create_parent_event(entity_id, meet_name, date_iso, combined_type):
     # placeholder with the real result moments later regardless.
     new_parent = {
         "entity_id": entity_id,
-        "title": combined_type, # Just "Decathlon"
+        "title": meet_name,  # meet name, like every other event; "Decathlon" lives in result.discipline_clean
         "start_time": f"{date_iso}T00:00:00Z",
         "category": "Athletics",
         "status": "completed",
         "event_key": parent_key,
         "is_parent": True,
-        "result": {"status": "Aggregated"}
+        "result": {"status": "Aggregated", "discipline_clean": combined_type}
     }
 
     ins = supabase.table("events").upsert(new_parent, on_conflict="entity_id,event_key").execute()
@@ -194,7 +226,8 @@ def upsert_event(entity_id, event_data, combined_context=None):
             # This IS the Summary Card
             event_key = f"{c_type}|Overall|{full_title}"
             is_parent = True
-            full_title = c_type 
+            # Title stays as the meet name (was overwritten with "Decathlon", which
+            # hid the meet in the app); the discipline is in result.discipline_clean.
 
     payload = {
         "entity_id": entity_id,
@@ -299,7 +332,7 @@ def run_combined_events_fix():
             supabase.table("events").upsert({
                 "entity_id": entity_id, "title": real_meet_name, "start_time": meet_events[0]['start_time'],
                 "category": "Athletics", "status": "completed", "is_parent": True,
-                "event_key": parent_key, "result": {"status": "Aggregated"}
+                "event_key": parent_key, "result": {"status": "Aggregated", "discipline_clean": c_type}
             }, on_conflict="entity_id,event_key").execute()
 
             p_fetch = supabase.table("events").select("id").eq("entity_id", entity_id).eq("event_key", parent_key).execute()
