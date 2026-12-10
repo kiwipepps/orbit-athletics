@@ -4,14 +4,14 @@ import re
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import pandas as pd
 from datetime import datetime, timedelta
 
 # 🟢 BULLETPROOF IMPORT PATHING
 # Tells Python to look one folder up to find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from utils.db_utils import upsert_entity, upsert_event, supabase, standardize_event_name, discipline_key, run_combined_events_fix
-from utils.wa_fetch import BASE_URL, fetch_next_data
+from utils.wa_fetch import fetch_next_data
+from utils.meets import meets_to_scrape, mark_meet
 
 from tqdm import tqdm
 
@@ -131,50 +131,32 @@ def build_event_key(event_name_raw: str, round_label: str, meet_name: str) -> st
 # just a name match; no need to infer the type from gender/indoor guessing.
 COMBINED_EVENT_KEYWORDS = ("Heptathlon", "Pentathlon", "Decathlon")
 
-# 🟢 PATH FIXES: Look in the 'data/' folder
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-data_dir = os.path.abspath(os.path.join(BASE_DIR, "..", "data"))
-log_file = os.path.join(data_dir, "scraped_log.txt")
+# 🟢 WHICH MEETS: read from the Supabase `meets` table (filled by
+# WorldAthleticsEvents.py) instead of the newest CSV + data/scraped_log.txt.
+# Window = the same env vars the events scraper uses, capped at today (future meets
+# have no results yet):
+#   nightly : EVENTS_LOOKBACK_DAYS (default 7) days ago -> today
+#   backfill: EVENTS_START_DATE -> EVENTS_END_DATE (set by run_backfill.ps1)
+# Meets still 'pending', 'no_results' (results posted late) or 'failed' in that
+# window are (re)tried. FORCE_RESCRAPE=1 re-scrapes already-scraped meets too.
+FORCE_RESCRAPE = os.getenv("FORCE_RESCRAPE", "") == "1"
 
-# 🟢 TOGGLE THIS to FORCE RESCRAPE
-FORCE_RESCRAPE = False
+_today = datetime.now().date()
+window_start = os.getenv("EVENTS_START_DATE") or (
+    _today - timedelta(days=int(os.getenv("EVENTS_LOOKBACK_DAYS", "7")))
+).isoformat()
+window_end = min(os.getenv("EVENTS_END_DATE") or _today.isoformat(), _today.isoformat())
 
-processed_urls = set()
-if os.path.exists(log_file) and not FORCE_RESCRAPE:
-    with open(log_file, "r") as f: processed_urls = set(line.strip() for line in f)
-    print(f"🔄 Resuming... Found {len(processed_urls)} scraped events.")
-
-df = None
 try:
-    if not os.path.exists(data_dir):
-        os.makedirs(data_dir, exist_ok=True)
-
-    csv_files = [f for f in os.listdir(data_dir) if f.startswith("world_athletics_events") and f.endswith(".csv")]
-
-    if not csv_files:
-        print(f"⚠️ No CSV files found in {data_dir}. Run WorldAthleticsEvents.py first.")
-        exit()
-
-    latest_file = max(csv_files, key=lambda f: os.path.getmtime(os.path.join(data_dir, f)))
-    df = pd.read_csv(os.path.join(data_dir, latest_file))
-    print(f"📂 Loaded {len(df)} meets from {latest_file}.")
+    meets = meets_to_scrape(window_start, window_end, force=FORCE_RESCRAPE)
 except Exception as e:
-    print(f"❌ Error loading CSV: {e}")
-    exit()
+    print(f"❌ Could not read meets from Supabase: {e}")
+    sys.exit(1)
 
-link_to_date = {}
-if df is not None:
-    for _, row in df.iterrows():
-        rl = row.get("Result Link")
-        if not isinstance(rl, str) or not rl.strip(): continue
-        key = rl.replace(BASE_URL, "").strip()
-        start_date_val = row.get("Start Date")
-        iso_date = parse_any_date_to_iso(str(start_date_val)) if start_date_val else None
-        link_to_date[key] = iso_date or ""
-
-links_to_scrape = []
-if df is not None:
-    links_to_scrape = [url for url in df.get("Result Link", pd.Series()).dropna() if isinstance(url, str)]
+print(f"📂 {len(meets)} meets to scrape between {window_start} and {window_end}"
+      f"{' (FORCE_RESCRAPE)' if FORCE_RESCRAPE else ''}.")
+if not meets:
+    print("   Nothing to do - run WorldAthleticsEvents.py first if you expected meets here.")
 
 if DRY_RUN:
     print("🧪 DRY_RUN is on: printing intended upserts instead of writing to Supabase.")
@@ -183,22 +165,23 @@ total_entities = 0
 total_events = 0
 
 try:
-    for base_url in tqdm(links_to_scrape, desc="Scraping Meets", unit="meet"):
-        full_url = base_url if base_url.startswith("http") else f"{BASE_URL}{base_url}"
-        if not FORCE_RESCRAPE and full_url in processed_urls: continue
-
-        key = full_url.replace(BASE_URL, "")
-        iso_date = link_to_date.get(key, "") or None
+    for meet in tqdm(meets, desc="Scraping Meets", unit="meet"):
+        full_url = meet["result_url"]
+        iso_date = meet.get("date") or None
 
         try:
             page_props = fetch_next_data(full_url)
         except Exception as e:
             tqdm.write(f"   ⚠️ Failed to fetch {full_url}: {e}")
+            if not DRY_RUN:
+                mark_meet(meet, "failed", error=e)
             continue
 
         cer = page_props.get("calendarEventsResults")
         if not cer:
             tqdm.write(f"   ⚠️ No results data for {full_url}")
+            if not DRY_RUN:
+                mark_meet(meet, "no_results")
             continue
 
         competition = cer.get("competition") or {}
@@ -378,19 +361,19 @@ try:
                         except Exception:
                             continue
 
+        meet_saved = 0
         if jobs:
             with ThreadPoolExecutor(max_workers=WRITE_WORKERS) as executor:
                 futures = [executor.submit(process_result, job) for job in jobs]
                 for future in as_completed(futures):
                     if future.result():
+                        meet_saved += 1
                         with counter_lock:
                             total_entities += 1
                             total_events += 1
 
         if not DRY_RUN:
-            with open(log_file, "a") as f:
-                f.write(full_url + "\n")
-                processed_urls.add(full_url)
+            mark_meet(meet, "scraped", results_count=meet_saved, title=competition.get("name"))
 
 except KeyboardInterrupt:
     tqdm.write("\n🛑 Stopped by user.")

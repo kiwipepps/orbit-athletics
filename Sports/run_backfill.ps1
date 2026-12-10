@@ -59,8 +59,8 @@ function Invoke-Step {
 #    the rolling-window default - see scrapers\WorldAthleticsEvents.py).
 Invoke-Step "Events calendar (backfill)" (Join-Path $SportsRoot "scrapers\WorldAthleticsEvents.py")
 
-# 2. Meet results - reads the CSV step 1 just wrote. Large ranges can mean many
-#    meets; already resumable (scraped_log.txt) if this needs to be re-run after
+# 2. Meet results - scrapes the range's meets that step 1 put in the `meets` table.
+#    Large ranges can mean many meets; resumable (status in `meets`) if re-run after
 #    an interruption - just run the same command again.
 Invoke-Step "Meet results (backfill)" (Join-Path $SportsRoot "scrapers\WorldAthleticsResults.py")
 

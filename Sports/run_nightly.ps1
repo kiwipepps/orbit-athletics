@@ -66,13 +66,13 @@ function Invoke-BoundedStep {
 
 "Nightly run started $(Get-Date) $(if ($DryRun) {'[DRY RUN]'})" | Tee-Object -FilePath $LogFile
 
-# 1. Events calendar - must run first; writes the CSV that step 2 reads.
+# 1. Events calendar - must run first; upserts meets into the Supabase `meets` table.
 #    Rolling window (default: 7 days back, 60 days ahead) computed automatically -
 #    override with EVENTS_LOOKBACK_DAYS / EVENTS_LOOKAHEAD_DAYS env vars if needed.
 Invoke-Step "Events calendar" (Join-Path $SportsRoot "scrapers\WorldAthleticsEvents.py")
 
-# 2. Meet results - depends on step 1's CSV (picks the most recently modified one).
-#    Skips already-scraped meets automatically (scraped_log.txt). Runs the
+# 2. Meet results - scrapes meets in the window that the `meets` table marks as
+#    pending / no_results / failed, and records each outcome there. Runs the
 #    combined-events (Decathlon/Heptathlon/Pentathlon) linking fix itself at the end.
 Invoke-Step "Meet results" (Join-Path $SportsRoot "scrapers\WorldAthleticsResults.py")
 

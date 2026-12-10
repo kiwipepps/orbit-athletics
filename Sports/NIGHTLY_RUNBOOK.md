@@ -21,8 +21,8 @@ below).
 ## Pipeline order, and why it's fixed
 
 ```
-1. WorldAthleticsEvents.py   -->  writes a CSV of meets in the date window
-2. WorldAthleticsResults.py  -->  reads that CSV, scrapes each new meet's results
+1. WorldAthleticsEvents.py   -->  upserts meets in the date window into Supabase `meets`
+2. WorldAthleticsResults.py  -->  scrapes meets that `meets` says still need results
 3. name_cleanup.py           -->  safe duplicate-athlete merges (fast, no external calls)
 4. AthleteImageLink.py       -->  find candidate Wikipedia photos (bounded, 20 min)
 5. AthleteImage.py           -->  download/upload matched photos (bounded, 20 min)
@@ -33,9 +33,31 @@ Athletics only recalculates rankings once a week (its own "Rank Dates" filter
 is always 7 days apart), so scraping it nightly just re-fetches identical data
 most nights.
 
-Steps 1 -> 2 are a hard dependency: `WorldAthleticsResults.py` picks the most
-recently modified `world_athletics_events_*.csv` in `Sports/data/` and reads
-its `Result Link` column, so the events scraper must run first every time.
+Steps 1 -> 2 are a hard dependency: `WorldAthleticsResults.py` asks the
+Supabase `meets` table for meets in its window whose `scrape_status` is
+`pending`, `no_results` or `failed`, so the events scraper must run first to
+put new meets there.
+
+### Pipeline state lives in Supabase (`meets` table)
+
+Since 2026-12-11 there are no state files: the old `data/scraped_log.txt` and
+`data/world_athletics_events_*.csv` were imported once with
+`audits/import_meets_from_files.py` and are no longer read. Every machine (or a
+cloud runner) sees the same state, so nothing needs syncing through git.
+
+| `scrape_status` | Meaning | Retried? |
+|---|---|---|
+| `pending` | Found by the events scraper, not tried yet | yes |
+| `no_results` | Page had no results yet | yes, while inside the window |
+| `failed` | Fetch error (`last_error` says why) | yes, while inside the window |
+| `scraped` | Results saved (`results_count`, `last_scraped_at`) | no (unless forced) |
+
+`scrape_attempts` counts tries. Handy checks in the Supabase SQL editor:
+
+```sql
+select scrape_status, count(*) from meets group by 1;
+select * from meets where scrape_status = 'failed' order by date desc;
+```
 Steps 3-5 don't depend on anything upstream and could run in any order, but
 keeping them in this sequence keeps the log easy to read.
 
@@ -55,9 +77,10 @@ end   = today + EVENTS_LOOKAHEAD_DAYS  (default 60)
 ```
 
 - **Lookback** (default 7 days) re-checks recent meets in case results were
-  posted a few days late — `WorldAthleticsResults.py` skips anything already
-  in `data/scraped_log.txt`, so this is cheap: only genuinely new links get
-  fetched.
+  posted a few days late — `WorldAthleticsResults.py` skips meets already
+  marked `scraped` in `meets`, so this is cheap: only meets still `pending`,
+  `no_results` or `failed` get fetched. The results scraper uses the same
+  window but stops at today (future meets have no results).
 - **Lookahead** (default 60 days) keeps the upcoming-events calendar populated
   for the app.
 
@@ -73,7 +96,7 @@ py -3.13 scrapers\WorldAthleticsEvents.py
 
 ## Safety: dry-run by default, live only when told
 
-`WorldAthleticsResults.py`, `AthleticsAthletes.py`, and `name_cleanup.py` all
+`WorldAthleticsEvents.py`, `WorldAthleticsResults.py`, `AthleticsAthletes.py`, and `name_cleanup.py` all
 default to `DRY_RUN = True` when run directly — they print what they'd do
 instead of writing to Supabase. This is intentional: if you double-click one
 of these files or run it manually, it stays safe.
@@ -91,16 +114,23 @@ entirely rather than let `-DryRun` be misleading.
 ## Known caveat: late-posted results
 
 If a meet is only partially complete when first scraped (day 1 posted, day 2
-not yet), its URL gets added to `scraped_log.txt` and will be **skipped** on
-future runs even after day 2's results go up — the resumability log doesn't
-currently distinguish "fully scraped" from "scraped once." In practice most
-meets post final results within a day or two, so this mostly affects
-multi-day championships. If you notice a meet missing results that should be
-there: temporarily set `FORCE_RESCRAPE = True` near the top of
-`scrapers/WorldAthleticsResults.py`, run it once with `$env:SCRAPER_LIVE = "1"`,
-then set `FORCE_RESCRAPE` back to `False` afterward. (The script runs its
-scraping logic at import time rather than behind a function, so this has to be
-a file edit rather than a one-liner override.)
+not yet), it is marked `scraped` and **skipped** on future runs even after
+day 2's results go up. In practice most meets post final results within a day
+or two, so this mostly affects multi-day championships. If a meet is missing
+results, set it back to pending in the Supabase SQL editor and the next run
+picks it up (as long as it's inside the window):
+
+```sql
+update meets set scrape_status = 'pending' where wa_id = 7237667;
+```
+
+To re-scrape everything in a window instead, set `FORCE_RESCRAPE=1`:
+
+```powershell
+$env:SCRAPER_LIVE = "1"; $env:FORCE_RESCRAPE = "1"
+py -3.13 scrapers\WorldAthleticsResults.py
+Remove-Item Env:\FORCE_RESCRAPE
+```
 
 ## Weekly maintenance
 
@@ -221,11 +251,12 @@ Can also be run directly without the dashboard:
 **A wide range means a lot of meets**, and each one takes a few seconds to
 scrape — a multi-year backfill could run for hours. That's expected and safe
 to leave running: if it gets interrupted partway (closed terminal, machine
-sleep, etc.), just re-run the exact same command — `scraped_log.txt` means
-already-scraped meets get skipped, so it resumes rather than starting over.
+sleep, etc.), just re-run the exact same command — meets already marked
+`scraped` in `meets` get skipped, so it resumes rather than starting over.
 (This resumability only applies to **live** runs, though — dry runs never
-write to the log, by design, since nothing was actually saved, so repeating a
-dry-run backfill always re-fetches everything from scratch.)
+write to `meets`, by design, so repeating a dry-run backfill always re-fetches
+everything from scratch. A dry-run backfill also only sees meets already in
+`meets`, because the dry-run events step doesn't add new ones.)
 
 ## Scheduling
 
@@ -249,8 +280,8 @@ everything's working before trusting it unattended.
 
 ## What "done" looks like each night
 
-- A new `world_athletics_events_*.csv` in `Sports/data/`.
-- `scraped_log.txt` grows by however many new meets had results in the window.
+- New / refreshed rows in the `meets` table for the date window.
+- Meets in the window move from `pending` / `no_results` to `scraped`.
 - New rows / updated `details` in the `entities` table (rankings + results).
 - Occasional `[WARN]` lines for a step that failed — the pipeline keeps going
   past a failed step rather than aborting the whole run, so check the log for
