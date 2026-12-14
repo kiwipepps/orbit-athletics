@@ -169,12 +169,16 @@ def queue():
 def delete_image(entity_id):
     try:
         # If deleted, we also mark it audited so it doesn't reappear if we reset images
+        # 🟢 FIX (2026-12-11): also clear the photo the app shows (image_url) and
+        # the stored download - before, rejected photos kept appearing in the app.
         supabase.table("entities").update({
             "image_source": None,
+            "image_url": None,
             "image_scrape_status": "rejected_manual",
             "image_audited": True, 
             "image_checked_at": datetime.now(timezone.utc).isoformat()
         }).eq("id", str(entity_id)).execute()
+        supabase.table("entity_images").delete().eq("entity_id", str(entity_id)).execute()
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)})

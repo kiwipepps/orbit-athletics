@@ -39,7 +39,7 @@ def fetch_all(table, columns):
     all_rows = []
     start = 0
     while True:
-        res = supabase.table(table).select(columns).range(start, start + BATCH_SIZE - 1).execute()
+        res = supabase.table(table).select(columns).order("id").range(start, start + BATCH_SIZE - 1).execute()
         rows = res.data
         if not rows:
             break

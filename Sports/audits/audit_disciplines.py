@@ -127,6 +127,7 @@ def fetch_unaudited_entities():
         res = supabase.table("entities")\
             .select("id,name,nationality,image_source,details,category,name_audited")\
             .or_("name_audited.is.null,name_audited.is.false")\
+            .order("id")\
             .range(start, start + batch_size - 1)\
             .execute()
         

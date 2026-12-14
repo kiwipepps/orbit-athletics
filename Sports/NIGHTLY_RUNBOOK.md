@@ -66,6 +66,28 @@ some checks (e.g. `name_cleanup.py` and the combined-events linking both
 query existing rows), so running the pipeline as one script beats running
 pieces ad hoc out of order.
 
+### How a meet gets scraped (since 2026-12-11)
+
+`WorldAthleticsResults.py` is split into small parts in `utils/`:
+
+| Part | Job |
+|---|---|
+| `wa_fetch.py` | Fetch pages. A 5xx answer ("nothing posted yet") is retried once, not 3x. |
+| `results_parser.py` | Turn a meet's pages into result rows. No network, no database. |
+| `results_writer.py` | Save a meet's rows in batches: one lookup for known athletes, one details call, results 500 per request. New athletes and combined events still go one by one. |
+| `raw_store.py` | Save a gzip copy of each meet's pages to the private bucket `raw-meets`, kept 60 days (`RAW_KEEP_DAYS`). `SAVE_RAW=0` turns it off. |
+
+Fixed a parser bug? Rebuild meets from their saved copies without contacting
+World Athletics:
+
+```powershell
+py -3.13 scrapers\rebuild_from_raw.py 7237667            # preview one meet
+py -3.13 scrapers\rebuild_from_raw.py --all --live       # rewrite every saved meet
+```
+
+Photos are shrunk to app size (600 px short side) before upload; existing ones
+can be shrunk with `py -3.13 images\shrink_images.py` (preview) / `--live`.
+
 ## The rolling date window
 
 `WorldAthleticsEvents.py` no longer has a hardcoded date range. Every run it
@@ -131,6 +153,42 @@ $env:SCRAPER_LIVE = "1"; $env:FORCE_RESCRAPE = "1"
 py -3.13 scrapers\WorldAthleticsResults.py
 Remove-Item Env:\FORCE_RESCRAPE
 ```
+
+## Inactive athlete clean-up (runs inside Supabase, weekly)
+
+Since 2026-12-11 a database job removes athletes with **no result in the last
+24 months**, unless they have a photo, a follower or a world ranking/points.
+Their older results go with them. If they compete again, the results scraper
+simply creates them again (new profile).
+
+- Runs Sundays ~4:17 am NZ time via `pg_cron` (job `prune-inactive-athletes-weekly`),
+  no PC needed. Free-tier projects that are paused don't run it.
+- Each run's removed list is saved in `maintenance.removed_athletes` (kept 1 year).
+- Refuses to run if it would remove more than 60% of all athletes.
+
+```sql
+select public.inactive_athletes_summary(24);           -- preview: who would go, who is kept and why
+select * from cron.job_run_details order by start_time desc limit 5;   -- last runs
+select run_at, removed from maintenance.removed_athletes order by run_at desc;
+select cron.unschedule('prune-inactive-athletes-weekly');              -- turn it off
+```
+
+## Data rules (since 2026-12-14)
+
+The database refuses an athlete whose `gender` isn't `male`/`female` or whose
+`nationality` isn't a 3-letter code. Event names are checked against the
+`disciplines` table: a result with a **new** name is still saved, and the name
+is added with `needs_review = true`. Check for new names now and then:
+
+```sql
+select name, first_seen from disciplines where needs_review order by first_seen desc;
+-- real new event:  update disciplines set needs_review = false where name = '...';
+-- spelling variant: fix utils/event_names.py, rename the results, then delete the row
+```
+
+Photos: the app shows `entities.image_url`. The downloader now sets it (and
+`entity_images`); rejecting a photo in `audits/audit_images.py` clears both, and
+the Wikipedia matcher never re-matches a rejected athlete.
 
 ## Weekly maintenance
 

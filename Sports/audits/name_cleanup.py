@@ -25,6 +25,7 @@ def fetch_all_entities():
         print(f"   -> Fetching rows {start} to {start + batch_size}...")
         res = supabase.table("entities")\
             .select("id,name,nationality,date_of_birth,gender,external_id")\
+            .order("id")\
             .range(start, start + batch_size - 1)\
             .execute()
         

@@ -174,8 +174,15 @@ def get_commons_package(title: str):
 def fetch_entities(limit: int):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=REFRESH_DAYS)).isoformat()
     q = supabase.table("entities").select("id,name,image_source,nationality").order("id").limit(limit)
+    # 🟢 Never re-match athletes whose photo was rejected in the review tool -
+    # refresh mode used to re-check them and could download the same photo again.
+    # (One combined `or` filter: two separate or_() calls don't combine reliably.)
+    not_rejected = ["image_scrape_status.is.null", "image_scrape_status.neq.rejected_manual"]
     if ENABLE_REFRESH_MODE:
-        q = q.or_(f"image_checked_at.is.null,image_checked_at.lt.{cutoff}")
+        due = ["image_checked_at.is.null", f"image_checked_at.lt.{cutoff}"]
+        q = q.or_(",".join(f"and({d},{r})" for d in due for r in not_rejected))
+    else:
+        q = q.or_(",".join(not_rejected))
     return q.execute().data or []
 
 def update_staging_status(entity_id, status, pending_download=False, source_url=None, license_text=None):

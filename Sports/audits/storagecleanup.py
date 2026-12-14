@@ -9,6 +9,29 @@ from utils.db_utils import supabase
 BUCKET = "entity-images"
 PREFIX = "athletes/"
 
+URL_MARKER = f"/public/{BUCKET}/"
+
+
+def referenced_paths():
+    """Every storage path an athlete record points to (ordered paging - see 2026-12-11 incident)."""
+    refs = set()
+    for table in ("entities", "entity_images"):
+        start = 0
+        while True:
+            rows = (supabase.table(table).select("id,image_url").not_.is_("image_url", "null")
+                    .order("id").range(start, start + 999).execute().data or [])
+            for r in rows:
+                url = r.get("image_url") or ""
+                if URL_MARKER in url:
+                    refs.add(url.split(URL_MARKER, 1)[1].split("?", 1)[0])
+            if len(rows) < 1000:
+                break
+            start += 1000
+    if not refs:
+        raise RuntimeError("Found no referenced photos at all - refusing to delete anything.")
+    return refs
+
+
 def cleanup_storage():
     print(f"🧹 Starting Storage Cleanup for {BUCKET}/{PREFIX}...")
 
@@ -43,6 +66,10 @@ def cleanup_storage():
         })
 
     # 3. Identify and Delete Old Files
+    # 🟢 SAFETY (2026-12-11): the app shows entities.image_url, which is often an
+    # OLDER file than the newest upload (entity_images) - "keep newest, delete the
+    # rest" would delete photos the app uses. Never delete a file any record points to.
+    referenced = referenced_paths()
     total_deleted = 0
     for athlete_id, versions in files_by_athlete.items():
         if len(versions) <= 1:
@@ -51,8 +78,10 @@ def cleanup_storage():
         # Sort by creation date (newest first)
         versions.sort(key=lambda x: x['created_at'], reverse=True)
         
-        # Keep the first one, delete the rest
-        to_delete = [v['full_path'] for v in versions[1:]]
+        # Keep the first one, delete the rest - except files still referenced
+        to_delete = [v['full_path'] for v in versions[1:] if v['full_path'] not in referenced]
+        if not to_delete:
+            continue
         
         print(f"   - Athlete {athlete_id}: Keeping newest, deleting {len(to_delete)} old files.")
         supabase.storage.from_(BUCKET).remove(to_delete)

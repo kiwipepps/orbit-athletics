@@ -229,7 +229,7 @@ def run_auto_audit():
     all_rows = []
     start = 0
     while True:
-        res = supabase.table("entities").select("id,name,nationality,details").is_("name_audited", "false").range(start, start + 999).execute()
+        res = supabase.table("entities").select("id,name,nationality,details").is_("name_audited", "false").order("id").range(start, start + 999).execute()
         if not res.data: break
         all_rows.extend(res.data)
         start += 1000

@@ -154,12 +154,15 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
         return insert_res.data[0]["id"]
 
 def upsert_athlete_image(entity_id, public_url):
+    # 🟢 FIX (2026-12-11): the app shows entities.image_url, but this used to
+    # write only entity_images - so new downloads never appeared in the app.
     try:
         supabase.table("entity_images").upsert({
             "entity_id": entity_id,
             "image_url": public_url,
             "updated_at": "now()"
         }, on_conflict="entity_id").execute()
+        supabase.table("entities").update({"image_url": public_url}).eq("id", entity_id).execute()
     except Exception as e:
         print(f"   ❌ Database update failed: {e}")
 

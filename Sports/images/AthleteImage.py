@@ -8,6 +8,7 @@ import re
 # Tells Python to look one folder up to find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from utils.db_utils import supabase, upsert_athlete_image
+from utils.images import shrink_image
 
 # =========================
 # CONFIG
@@ -68,9 +69,17 @@ def download_and_upload_to_supabase(entity_id, source_url, filename_base):
         
         print(f"   -> Uploading to Storage bucket: {SUPABASE_BUCKET}...")
         
+        # 🟢 Shrink to app size before upload (utils/images.py) - full-size
+        # Wikimedia originals averaged ~270 kB and filled the free-tier bucket.
+        try:
+            file_bytes = shrink_image(r.content)
+        except Exception as e:
+            print(f"   ⚠️ Could not shrink image, uploading original: {e}")
+            file_bytes = r.content
+
         supabase.storage.from_(SUPABASE_BUCKET).upload(
             path=file_path,
-            file=r.content, # <--- FIX: Passing raw bytes here
+            file=file_bytes,
             file_options={"content-type": "image/jpeg", "x-upsert": "true"}
         )
         
