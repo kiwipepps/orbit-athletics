@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from utils.db_utils import supabase
+from utils.db_utils import db, supabase
 from utils.images import needs_shrink, shrink_image
 
 LIVE = "--live" in sys.argv
@@ -85,7 +85,7 @@ def process(path):
 
 def process_once(path):
     """Download, shrink, re-upload. Returns (old_bytes, new_bytes, status)."""
-    store = supabase.storage.from_(BUCKET)
+    store = db().storage.from_(BUCKET)
     data = store.download(path)
     if not needs_shrink(data):
         return len(data), len(data), "skipped"

@@ -1,8 +1,11 @@
 import os
+import threading
 import re
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from supabase import create_client, Client
+
+from utils.wa_ids import wa_athlete_id
 
 # --- 1. SETUP & CONNECTION ---
 # 🟢 BULLETPROOF .ENV PATHING (Forces it to look one folder up)
@@ -17,6 +20,24 @@ if not url or not key:
     raise ValueError(f"Missing SUPABASE_URL or SUPABASE_KEY. Please check your .env file at {env_path}")
 
 supabase: Client = create_client(url, key)
+
+# 🟢 FIX (2026-12-16): the Supabase client talks HTTP/2 over one shared
+# connection, which is not safe to use from several threads at once - the
+# writer threads' requests got mixed up ("400 Bad Request" from Cloudflare,
+# "deque mutated during iteration", "StreamIDTooLowError") and every write was
+# retried. Each thread now gets its own client; the main thread keeps using
+# `supabase`.
+_thread_clients = threading.local()
+
+
+def db() -> Client:
+    """This thread's own Supabase client (the shared one on the main thread)."""
+    if threading.current_thread() is threading.main_thread():
+        return supabase
+    client = getattr(_thread_clients, "client", None)
+    if client is None:
+        client = _thread_clients.client = create_client(url, key)
+    return client
 
 # --- 2. HELPER FUNCTIONS ---
 
@@ -41,7 +62,7 @@ def _could_be_same_person(row, external_id, gender):
 
 def _free_slug(base):
     """base if unused, else base-2, base-3, ... (slug is unique in entities)."""
-    rows = supabase.table("entities").select("slug").or_(f"slug.eq.{base},slug.like.{base}-*").execute().data or []
+    rows = db().table("entities").select("slug").or_(f"slug.eq.{base},slug.like.{base}-*").execute().data or []
     taken = {r["slug"] for r in rows}
     if base not in taken:
         return base
@@ -65,7 +86,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
         nationality = athlete_data.get("nationality")
         gender = athlete_data.get("gender", "male")
         dob = athlete_data.get("date_of_birth") or athlete_data.get("dob")
-        external_id = athlete_data.get("external_id")
+        external_id = wa_athlete_id(athlete_data.get("external_id"))  # number only (2026-12-16)
         incoming_gender = athlete_data.get("gender")  # None if the source didn't say
     else:
         name = data_or_name
@@ -90,7 +111,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
 
     try:
         if external_id:
-            response_ext = supabase.table("entities").select("*").eq("external_id", external_id).execute()
+            response_ext = db().table("entities").select("*").eq("external_id", external_id).execute()
             if response_ext.data:
                 existing_data = response_ext.data[0]
 
@@ -98,7 +119,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
             # Same name + country can be several different people (common in
             # e.g. Chinese youth results), stored as slug, slug-2, slug-3...
             # Only reuse a profile that could actually be this athlete.
-            candidates = supabase.table("entities").select("*").or_(
+            candidates = db().table("entities").select("*").or_(
                 f"slug.eq.{target_slug},slug.like.{target_slug}-*"
             ).execute().data or []
             match = next((c for c in candidates if external_id and c.get("external_id") == external_id), None) \
@@ -107,11 +128,11 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
                 existing_data = match
                 matched_by_slug = True
             elif nationality:
-                response_fallback = supabase.table("entities").select("*").eq("slug", fallback_slug).execute()
+                response_fallback = db().table("entities").select("*").eq("slug", fallback_slug).execute()
                 if response_fallback.data and _could_be_same_person(response_fallback.data[0], external_id, incoming_gender):
                     existing_data = response_fallback.data[0]
                     matched_by_slug = True
-                    supabase.table("entities").update({
+                    db().table("entities").update({
                         "slug": target_slug,
                         "nationality": nationality
                     }).eq("id", existing_data["id"]).execute()
@@ -136,7 +157,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
         if matched_by_slug and external_id and not existing_data.get("external_id"):
             update_payload["external_id"] = external_id
         if update_payload:
-            supabase.table("entities").update(update_payload).eq("id", entity_id).execute()
+            db().table("entities").update(update_payload).eq("id", entity_id).execute()
         return entity_id
     else:
         payload = {
@@ -150,19 +171,19 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
             "date_of_birth": dob,
             "external_id": external_id
         }
-        insert_res = supabase.table("entities").insert(payload).execute()
+        insert_res = db().table("entities").insert(payload).execute()
         return insert_res.data[0]["id"]
 
 def upsert_athlete_image(entity_id, public_url):
     # 🟢 FIX (2026-12-11): the app shows entities.image_url, but this used to
     # write only entity_images - so new downloads never appeared in the app.
     try:
-        supabase.table("entity_images").upsert({
+        db().table("entity_images").upsert({
             "entity_id": entity_id,
             "image_url": public_url,
             "updated_at": "now()"
         }, on_conflict="entity_id").execute()
-        supabase.table("entities").update({"image_url": public_url}).eq("id", entity_id).execute()
+        db().table("entities").update({"image_url": public_url}).eq("id", entity_id).execute()
     except Exception as e:
         print(f"   ❌ Database update failed: {e}")
 
@@ -172,7 +193,7 @@ def get_or_create_parent_event(entity_id, meet_name, date_iso, combined_type):
     parent_key = f"{combined_type}|Overall|{meet_name}"
     
     # 1. Check if it exists
-    res = supabase.table("events").select("id").match({
+    res = db().table("events").select("id").match({
         "entity_id": entity_id,
         "event_key": parent_key
     }).execute()
@@ -196,7 +217,7 @@ def get_or_create_parent_event(entity_id, meet_name, date_iso, combined_type):
         "result": {"status": "Aggregated", "discipline_clean": combined_type}
     }
 
-    ins = supabase.table("events").upsert(new_parent, on_conflict="entity_id,event_key").execute()
+    ins = db().table("events").upsert(new_parent, on_conflict="entity_id,event_key").execute()
     return ins.data[0]['id']
 
 # 🟢 UPDATED: Handles Parent/Child Linking
@@ -245,7 +266,7 @@ def upsert_event(entity_id, event_data, combined_context=None):
     }
 
     try:
-        supabase.table("events").upsert(
+        db().table("events").upsert(
             payload,
             on_conflict="entity_id,event_key"
         ).execute()
@@ -287,7 +308,7 @@ def normalize_combined(s):
 def run_combined_events_fix():
     print("\n🧹 Running Post-Scrape Cleanup (Linking Combined Events)...")
 
-    res = supabase.table("events").select("entity_id, start_time, result, event_key, title").or_("event_key.ilike.%Decathlon%,event_key.ilike.%Heptathlon%,event_key.ilike.%Pentathlon%").execute()
+    res = db().table("events").select("entity_id, start_time, result, event_key, title").or_("event_key.ilike.%Decathlon%,event_key.ilike.%Heptathlon%,event_key.ilike.%Pentathlon%").execute()
     triggers = res.data
     if not triggers: return
 
@@ -312,7 +333,7 @@ def run_combined_events_fix():
     count = 0
     for (entity_id, date_str), info in targets.items():
         c_type = info['type']
-        all_events = supabase.table("events").select("*").eq("entity_id", entity_id).execute().data
+        all_events = db().table("events").select("*").eq("entity_id", entity_id).execute().data
         dt_start = datetime.strptime(date_str, "%Y-%m-%d")
         dt_end = dt_start + timedelta(days=3)
         meet_events = [e for e in all_events if e['start_time'] and dt_start <= datetime.strptime(e['start_time'][:10], "%Y-%m-%d") < dt_end]
@@ -329,16 +350,16 @@ def run_combined_events_fix():
         if parent_rows:
             parent_id = parent_rows[0]['id']
             if parent_rows[0]['title'] in ['Decathlon', 'Heptathlon', 'Pentathlon'] and real_meet_name != parent_rows[0]['title']:
-                supabase.table("events").update({"title": real_meet_name}).eq("id", parent_id).execute()
+                db().table("events").update({"title": real_meet_name}).eq("id", parent_id).execute()
         else:
             parent_key = f"{c_type}|Overall|{real_meet_name}"
-            supabase.table("events").upsert({
+            db().table("events").upsert({
                 "entity_id": entity_id, "title": real_meet_name, "start_time": meet_events[0]['start_time'],
                 "category": "Athletics", "status": "completed", "is_parent": True,
                 "event_key": parent_key, "result": {"status": "Aggregated", "discipline_clean": c_type}
             }, on_conflict="entity_id,event_key").execute()
 
-            p_fetch = supabase.table("events").select("id").eq("entity_id", entity_id).eq("event_key", parent_key).execute()
+            p_fetch = db().table("events").select("id").eq("entity_id", entity_id).eq("event_key", parent_key).execute()
             if not p_fetch.data: continue
             parent_id = p_fetch.data[0]['id']
 
@@ -355,9 +376,9 @@ def run_combined_events_fix():
 
             if is_sub:
                 if norm_disc == norm_type:
-                    supabase.table("events").update({"result": child['result']}).eq("id", parent_id).execute()
-                    supabase.table("events").delete().eq("id", child['id']).execute()
+                    db().table("events").update({"result": child['result']}).eq("id", parent_id).execute()
+                    db().table("events").delete().eq("id", child['id']).execute()
                 else:
-                    supabase.table("events").update({"parent_event_id": parent_id}).eq("id", child['id']).execute()
+                    db().table("events").update({"parent_event_id": parent_id}).eq("id", child['id']).execute()
         count += 1
     print(f"✅ Cleanup Complete. Processed {count} groups.")

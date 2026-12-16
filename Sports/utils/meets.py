@@ -12,9 +12,9 @@ import re
 from datetime import datetime, timezone
 
 from utils.db_utils import supabase
-from utils.wa_fetch import BASE_URL
+from utils.wa_fetch import NEW_BASE
 
-RESULTS_PATH = "/competition/calendar-results/results/"
+RESULTS_PATH = "/competitions/calendar-results/results/"
 TO_SCRAPE_STATUSES = ("pending", "no_results", "failed")
 BATCH_SIZE = 500
 PAGE_SIZE = 1000  # PostgREST default max rows per request
@@ -29,7 +29,7 @@ def wa_id_from_url(url):
 
 
 def result_url(wa_id):
-    return f"{BASE_URL}{RESULTS_PATH}{wa_id}"
+    return f"{NEW_BASE}{RESULTS_PATH}{wa_id}"
 
 
 def iso_date(value):

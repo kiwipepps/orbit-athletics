@@ -10,14 +10,18 @@ from tqdm import tqdm
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from utils.db_utils import upsert_entity, standardize_event_name, discipline_key
-from utils.wa_fetch import BASE_URL, fetch_html
+from utils.wa_fetch import NEW_BASE, call_action
+from utils.wa_ids import wa_athlete_id
 
 # 🟢 SAFETY: prints intended upserts instead of writing to Supabase until verified.
 # Defaults to safe (dry) even if unset — a scheduled/nightly run must explicitly set
 # SCRAPER_LIVE=1 to write for real. Manual/interactive runs stay safe by default.
 DRY_RUN = os.getenv("SCRAPER_LIVE", "") != "1"
 
+# Top 100 per event (decided 2026-12-16): the new site serves 50 per page.
 PAGES_PER_EVENT = 2
+PAGE_SIZE = 50
+RANKINGS_PAGE = f"{NEW_BASE}/stats/world-rankings"
 
 # 🟢 PERFORMANCE: see WorldAthleticsResults.py for the full rationale — these are
 # I/O-bound Supabase calls, threaded for wall-clock speed. RESULT_WRITE_RETRIES
@@ -61,10 +65,18 @@ genders = [
 ]
 
 
-def scrape_event_page(gender_label, event_slug, page):
-    url = f"{BASE_URL}/world-rankings/{event_slug}/{gender_label}"
-    soup = fetch_html(url, params={"page": page} if page > 1 else None)
-    return soup.select("table tbody tr")
+def fetch_rankings_page(gender_code, event_code, page):
+    """One page of a world rankings list, via the rankings page's own
+    getWorldRankingsData action (new site, Dec 2026) - the same request the page
+    makes when a visitor picks an event/gender/page. Returns (items, metadata)."""
+    data = call_action(RANKINGS_PAGE, "getWorldRankingsData", [{
+        "gender": gender_code, "eventGroupId": event_code, "eventGroupScope": "discipline",
+        "areaScope": "world", "regionCode": "", "limitByCountry": "all",
+        "date": "", "page": page, "pageSize": PAGE_SIZE,
+    }])
+    if not data:
+        return [], {}
+    return data.get("items") or [], data.get("metadata") or {}
 
 
 def process_athlete(entity_data):
@@ -103,41 +115,32 @@ def main():
 
                 for page in range(1, PAGES_PER_EVENT + 1):
                     try:
-                        rows = scrape_event_page(gender_label, event_slug, page)
+                        items, meta = fetch_rankings_page("m" if gender_value == "male" else "w", event_slug, page)
                     except Exception as e:
                         tqdm.write(f"⚠️ Failed to fetch {clean_event} ({gender_label}) page {page}: {e}")
                         break
 
-                    if not rows:
-                        tqdm.write(f"⚠️ No rows found for {clean_event} page {page}")
+                    if not items:
+                        tqdm.write(f"⚠️ No rows found for {clean_event} ({gender_label}) page {page}")
                         break
 
-                    for row in rows:
-                        cols = row.find_all("td")
-                        if len(cols) < 5:
-                            continue
+                    for item in items:
                         try:
-                            rank_txt = cols[0].get_text(strip=True)
-                            rank = int(rank_txt) if rank_txt.isdigit() else 999
-                            name = format_name(cols[1].get_text(strip=True))
-                            dob_raw = cols[2].get_text(strip=True)
-                            nationality = cols[3].get_text(strip=True)
-                            points_txt = cols[4].get_text(strip=True)
-                            points = int(points_txt) if points_txt.isdigit() else 0
-
-                            dob = convert_date(dob_raw)
-
-                            # 🟢 STABLE ID: each ranking row carries data-athlete-url,
-                            # e.g. "/athletes/jamaica/oblique-seville-14737998" — the same
-                            # country/slug shape as the results page's urlSlug, so both
-                            # scrapers produce an identical dedupe key.
-                            athlete_url = row.get("data-athlete-url") or ""
-                            external_id = athlete_url.replace("/athletes/", "").strip("/") or None
+                            athlete = item.get("athlete") or {}
+                            rank = item.get("worldPlace") or 999
+                            points = item.get("rankingScore") or 0
+                            name = f"{(athlete.get('firstName') or '').strip()} {(athlete.get('lastName') or '').strip()}".strip()
+                            if not name:
+                                continue
+                            nationality = athlete.get("nationalityCode") or ""
+                            # "D" = full date known; otherwise only the year is real.
+                            dob = (athlete.get("ISOBirthDate") or "")[:10] if athlete.get("birthDateValidity") == "D" else None
+                            external_id = wa_athlete_id(athlete.get("id") or athlete.get("url"))
 
                             entity_data = {
                                 "name": name,
                                 "nationality": nationality,
-                                "dob": dob,
+                                "dob": dob or None,
                                 "gender": gender_value,
                                 "category": "Sport",
                                 "subcategory": "Athletics",

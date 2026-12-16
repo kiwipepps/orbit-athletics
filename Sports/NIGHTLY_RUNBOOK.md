@@ -18,6 +18,30 @@ trigger a step manually, or pull a large historical date range in one go (see
 [Dashboard](#dashboard) and [Backfilling a date range](#backfilling-a-date-range)
 below).
 
+## World Athletics' new site (since 2026-12-16)
+
+worldathletics.org was rebuilt in December 2026 (pages under `/en/...`). The
+scrapers read it like this (all in `utils/wa_fetch.py`):
+
+| Data | How |
+|---|---|
+| Meet list | JSON address `/en/api/competitions?toggle=results\|upcoming&from=…&to=…&top=50&skip=…` |
+| Meet results | Page download (default day) + the page's `getCompetitionResultsView` action for other days |
+| World rankings | The rankings page's `getWorldRankingsData` action (event, gender, page of 50) — top 100 per event |
+
+"Actions" are the requests the site's own pages send when a visitor picks a
+day/event/page. Their ids change whenever World Athletics updates the site, so
+the scraper looks them up by name in the page's scripts at the start of each
+run (and once more if a call fails).
+
+Athletes are matched on World Athletics' athlete **number** (`external_id`,
+e.g. `14826088`), which is the same on old and new pages.
+
+**If the site changes again**: the results scraper stops after 5 meets in a row
+with unreadable pages ("World Athletics has probably changed its site again").
+Those meets are marked `failed` and are retried on the next run once the
+scraper is fixed - nothing is lost.
+
 ## Pipeline order, and why it's fixed
 
 ```

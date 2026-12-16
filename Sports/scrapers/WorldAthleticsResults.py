@@ -1,4 +1,4 @@
-"""Scrape results for World Athletics meets that the `meets` table says still need them.
+r"""Scrape results for World Athletics meets that the `meets` table says still need them.
 
 Per meet: fetch every day of its results page -> save a compressed raw copy
 (utils/raw_store.py, 60 days) -> turn it into result rows (utils/results_parser.py)
@@ -26,12 +26,13 @@ from utils.meets import mark_meet, meets_to_scrape
 from utils.raw_store import prune_raw, save_raw
 from utils.results_parser import build_jobs, describe_job, meet_info
 from utils.results_writer import write_meet_results
-from utils.wa_fetch import fetch_next_data
+from utils.wa_fetch import NEW_BASE, SiteChanged, call_action, fetch_page_object
 
 # 🟢 SAFETY: prints intended writes instead of touching Supabase unless SCRAPER_LIVE=1.
 DRY_RUN = os.getenv("SCRAPER_LIVE", "") != "1"
 FORCE_RESCRAPE = os.getenv("FORCE_RESCRAPE", "") == "1"
 SAVE_RAW = os.getenv("SAVE_RAW", "1") == "1"
+SITE_CHANGED_LIMIT = 5
 
 _today = datetime.now().date()
 window_start = os.getenv("EVENTS_START_DATE") or (
@@ -40,22 +41,32 @@ window_start = os.getenv("EVENTS_START_DATE") or (
 window_end = min(os.getenv("EVENTS_END_DATE") or _today.isoformat(), _today.isoformat())
 
 
-def fetch_meet_days(url):
-    """calendarEventsResults for every day of a meet. WA paginates results by day
-    (?day=2, ...) and the plain URL only returns day 1 - for combined events the
-    final standings live on the last day. One bad extra day is skipped, not fatal."""
-    first = fetch_next_data(url).get("calendarEventsResults")
-    if not first:
-        return None
-    days = [first]
-    for day_info in (first.get("options") or {}).get("days") or []:
-        day_num = day_info.get("day")
-        if not day_num or day_num == 1:
+def results_page(wa_id):
+    return f"{NEW_BASE}/competitions/calendar-results/results/{wa_id}"
+
+
+def fetch_meet_days(wa_id):
+    """One results view per meet day (new site, Dec 2026). The page download
+    holds its default day; the other days come from the page's own
+    getCompetitionResultsView action, exactly as when a visitor picks a day.
+    Returns None when nothing is posted yet. One bad extra day is skipped."""
+    url = results_page(wa_id)
+    first = fetch_page_object(url, "initialView")
+    views = {str(first.get("selectedDay")): first}
+    for opt in first.get("dayOptions") or []:
+        day = str(opt.get("value"))
+        if day in views:
             continue
         try:
-            days.append(fetch_next_data(url, params={"day": day_num}).get("calendarEventsResults") or {})
+            view = call_action(url, "getCompetitionResultsView", [int(wa_id), int(day)])
+            if view:
+                views[day] = view
         except Exception as e:
-            tqdm.write(f"   ⚠️ Failed to fetch day {day_num} for {url}: {e}")
+            tqdm.write(f"   ⚠️ Failed to fetch day {day} of meet {wa_id}: {e}")
+    order = [str(o.get("value")) for o in (first.get("dayOptions") or [])] or list(views)
+    days = [views[d] for d in order if d in views]
+    if not any(v.get("groups") for v in days):
+        return None
     return days
 
 
@@ -73,11 +84,12 @@ def main():
 
     totals = {"results": 0, "saved": 0, "duplicates": 0, "no_results_yet": 0, "failed": 0, "raw_bytes": 0, "raw_meets": 0}
     shown = 0
+    site_changed = 0  # consecutive meets whose page data could not be read
     try:
         for meet in tqdm(meets, desc="Scraping Meets", unit="meet"):
-            url = meet["result_url"]
+            url = results_page(meet["wa_id"])
             try:
-                days = fetch_meet_days(url)
+                days = fetch_meet_days(meet["wa_id"])
             except requests.HTTPError as e:
                 code = e.response.status_code if e.response is not None else None
                 if code and code >= 500:  # WA's answer for "nothing posted yet"
@@ -95,7 +107,15 @@ def main():
                 totals["failed"] += 1
                 if not DRY_RUN:
                     mark_meet(meet, "failed", error=e)
+                if isinstance(e, SiteChanged):
+                    site_changed += 1
+                    if site_changed >= SITE_CHANGED_LIMIT:
+                        tqdm.write(f"\n🛑 {site_changed} meets in a row had no readable page data - World "
+                                   "Athletics has probably changed its site again. Stopping this run; "
+                                   "the scraper needs updating (see NIGHTLY_RUNBOOK.md).")
+                        break
                 continue
+            site_changed = 0
 
             if not days:
                 totals["no_results_yet"] += 1
