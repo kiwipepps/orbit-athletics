@@ -100,6 +100,10 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
 
     target_slug = create_slug(name, nationality)
     fallback_slug = create_slug(name, "unk")
+    # 🟢 FIX (2026-12-18): profiles made by an older scraper dropped hyphens
+    # inside names (melissa-jeffersonwooden-usa for Melissa JEFFERSON-WOODEN), so
+    # also look for that spelling - otherwise a second profile gets created.
+    legacy_slug = create_slug((name or "").replace("-", ""), nationality)
 
     new_details = {}
     if isinstance(data_or_name, dict) and "details" in data_or_name:
@@ -121,6 +125,7 @@ def upsert_entity(data_or_name, nationality=None, discipline=None):
             # Only reuse a profile that could actually be this athlete.
             candidates = db().table("entities").select("*").or_(
                 f"slug.eq.{target_slug},slug.like.{target_slug}-*"
+                + (f",slug.eq.{legacy_slug},slug.like.{legacy_slug}-*" if legacy_slug != target_slug else "")
             ).execute().data or []
             match = next((c for c in candidates if external_id and c.get("external_id") == external_id), None) \
                 or next((c for c in candidates if _could_be_same_person(c, external_id, incoming_gender)), None)

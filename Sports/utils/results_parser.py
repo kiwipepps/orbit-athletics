@@ -84,7 +84,7 @@ def _dob(row, athlete):
 
 def _athlete_payload(row, gender):
     athlete = row.get("athlete") or {}
-    name = f"{(athlete.get('firstName') or '').strip()} {(athlete.get('lastName') or '').strip()}".strip()
+    name = f"{(athlete.get('firstName') or '').strip()} {(athlete.get('lastName') or '').strip()}".strip(" .")
     if not name:
         return None
     return {

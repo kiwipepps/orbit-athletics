@@ -9,7 +9,7 @@ from tqdm import tqdm
 # This tells Python to look one folder up (in the Sports folder) so it can find 'utils'
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from utils.db_utils import upsert_entity, standardize_event_name, discipline_key
+from utils.db_utils import upsert_entity, standardize_event_name, discipline_key, supabase
 from utils.wa_fetch import NEW_BASE, call_action
 from utils.wa_ids import wa_athlete_id
 
@@ -103,6 +103,13 @@ def main():
 
     total_synced = 0
     total_printed = 0
+    # 🟢 Stale ranks (2026-12-18): WA numbers seen per discipline key, and which
+    # keys were fetched completely (every page, both genders). After the run,
+    # athletes holding an old rank for a complete key who aren't in today's
+    # lists get "N/A" back (RPC clear_stale_rankings).
+    keep = {}
+    incomplete = set()
+    finished = False
 
     try:
         for g in genders:
@@ -111,6 +118,8 @@ def main():
 
             for event_slug in tqdm(g["events"], desc=f"Scraping {gender_label.upper()}"):
                 clean_event = standardize_event_name(event_slug)
+                key = discipline_key(clean_event)
+                keep.setdefault(key, set())
                 jobs = []
 
                 for page in range(1, PAGES_PER_EVENT + 1):
@@ -118,10 +127,12 @@ def main():
                         items, meta = fetch_rankings_page("m" if gender_value == "male" else "w", event_slug, page)
                     except Exception as e:
                         tqdm.write(f"⚠️ Failed to fetch {clean_event} ({gender_label}) page {page}: {e}")
+                        incomplete.add(key)
                         break
 
                     if not items:
                         tqdm.write(f"⚠️ No rows found for {clean_event} ({gender_label}) page {page}")
+                        incomplete.add(key)
                         break
 
                     for item in items:
@@ -129,13 +140,15 @@ def main():
                             athlete = item.get("athlete") or {}
                             rank = item.get("worldPlace") or 999
                             points = item.get("rankingScore") or 0
-                            name = f"{(athlete.get('firstName') or '').strip()} {(athlete.get('lastName') or '').strip()}".strip()
+                            name = f"{(athlete.get('firstName') or '').strip()} {(athlete.get('lastName') or '').strip()}".strip(" .")
                             if not name:
                                 continue
                             nationality = athlete.get("nationalityCode") or ""
                             # "D" = full date known; otherwise only the year is real.
                             dob = (athlete.get("ISOBirthDate") or "")[:10] if athlete.get("birthDateValidity") == "D" else None
                             external_id = wa_athlete_id(athlete.get("id") or athlete.get("url"))
+                            if external_id:
+                                keep[key].add(external_id)
 
                             entity_data = {
                                 "name": name,
@@ -167,7 +180,10 @@ def main():
                         for future in as_completed(futures):
                             if future.result():
                                 total_synced += 1
+                            else:
+                                incomplete.add(key)  # don't clear ranks we may not have saved
 
+        finished = True
     except KeyboardInterrupt:
         print("\n🛑 Stopped by user.")
     except Exception as e:
@@ -177,6 +193,17 @@ def main():
             print(f"\n🧪 DRY_RUN complete. {total_printed} athlete rows would have been processed.")
         else:
             print(f"\n✅ Sync Complete. {total_synced} athletes processed.")
+            if finished:
+                cleared = 0
+                for key, ids in keep.items():
+                    if key in incomplete or not ids:
+                        continue
+                    try:
+                        cleared += supabase.rpc("clear_stale_rankings", {"p_key": key, "p_keep": sorted(ids)}).execute().data or 0
+                    except Exception as e:
+                        print(f"   ⚠️ Could not clear old {key} ranks: {e}")
+                skipped = f" (skipped incomplete: {', '.join(sorted(incomplete))})" if incomplete else ""
+                print(f"   🧹 Cleared {cleared} out-of-date ranks{skipped}.")
 
 
 if __name__ == "__main__":
