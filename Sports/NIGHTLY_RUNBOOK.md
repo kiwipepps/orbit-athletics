@@ -178,6 +178,19 @@ py -3.13 scrapers\WorldAthleticsResults.py
 Remove-Item Env:\FORCE_RESCRAPE
 ```
 
+To scrape only one series, set `MEET_CATEGORY` (matched against the meet's WA
+category, case-insensitive). E.g. every 2026 Diamond League meeting still pending:
+
+```powershell
+$env:EVENTS_START_DATE = "2026-01-01"; $env:EVENTS_END_DATE = "2026-12-31"; $env:MEET_CATEGORY = "Diamond League"
+py -3.13 scrapers\WorldAthleticsResults.py                          # preview: lists the meets, writes nothing
+$env:SCRAPER_LIVE = "1"; py -3.13 scrapers\WorldAthleticsResults.py  # live
+Remove-Item Env:\SCRAPER_LIVE, Env:\MEET_CATEGORY, Env:\EVENTS_START_DATE, Env:\EVENTS_END_DATE
+```
+
+Meets only exist here once `WorldAthleticsEvents.py` has loaded the calendar for
+their dates (same `EVENTS_START_DATE` / `EVENTS_END_DATE` variables).
+
 ## Inactive athlete clean-up (runs inside Supabase, weekly)
 
 Since 2026-12-11 a database job removes athletes with **no result in the last

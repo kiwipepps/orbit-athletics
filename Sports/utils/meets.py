@@ -77,9 +77,11 @@ def upsert_meets(rows):
     return len(rows)
 
 
-def meets_to_scrape(start_date, end_date, force=False):
+def meets_to_scrape(start_date, end_date, force=False, category=None):
     """Meets dated within [start_date, end_date] that still need results, oldest first.
-    force=True also returns meets already marked scraped."""
+    force=True also returns meets already marked scraped.
+    category: only meets whose WA category contains this text (case-insensitive),
+    e.g. "Diamond League" (also matches "Wanda Diamond League Finals")."""
     out, offset = [], 0
     while True:
         q = (
@@ -90,6 +92,8 @@ def meets_to_scrape(start_date, end_date, force=False):
         )
         if not force:
             q = q.in_("scrape_status", list(TO_SCRAPE_STATUSES))
+        if category:
+            q = q.ilike("category", f"%{category}%")
         page = q.order("date").order("wa_id").range(offset, offset + PAGE_SIZE - 1).execute().data or []
         out.extend(page)
         if len(page) < PAGE_SIZE:

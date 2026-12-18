@@ -32,6 +32,8 @@ from utils.wa_fetch import NEW_BASE, SiteChanged, call_action, fetch_page_object
 DRY_RUN = os.getenv("SCRAPER_LIVE", "") != "1"
 FORCE_RESCRAPE = os.getenv("FORCE_RESCRAPE", "") == "1"
 SAVE_RAW = os.getenv("SAVE_RAW", "1") == "1"
+# Optional: only meets whose WA category contains this text, e.g. "Diamond League".
+MEET_CATEGORY = (os.getenv("MEET_CATEGORY") or "").strip() or None
 SITE_CHANGED_LIMIT = 5
 
 _today = datetime.now().date()
@@ -72,13 +74,17 @@ def fetch_meet_days(wa_id):
 
 def main():
     try:
-        meets = meets_to_scrape(window_start, window_end, force=FORCE_RESCRAPE)
+        meets = meets_to_scrape(window_start, window_end, force=FORCE_RESCRAPE, category=MEET_CATEGORY)
     except Exception as e:
         print(f"❌ Could not read meets from Supabase: {e}")
         sys.exit(1)
 
     print(f"📂 {len(meets)} meets to scrape between {window_start} and {window_end}"
+          f"{f' in category {MEET_CATEGORY!r}' if MEET_CATEGORY else ''}"
           f"{' (FORCE_RESCRAPE)' if FORCE_RESCRAPE else ''}.")
+    if MEET_CATEGORY:
+        for m in meets:
+            print(f"   - {m['date']}  {m['title']}  ({m['wa_id']})")
     if DRY_RUN:
         print("🧪 DRY_RUN is on: printing intended writes instead of touching Supabase.")
 
